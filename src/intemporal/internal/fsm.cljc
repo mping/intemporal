@@ -12,7 +12,7 @@
   It enforces snapshot -> replay -> pre-effect commit -> effect -> outcome
   commit; only adapters invoke user code or access live resources.
 
-  See the [Mermaid state diagram](../../../doc/fsm.mermaid) for the complete
+  See the [Mermaid state diagram](../../../doc/fsm2.mermaid) for the complete
   phase and command flow.")
 
 (def terminal-statuses #{:completed :failed :cancelled :terminated})
@@ -288,8 +288,6 @@
   {:phase :load-snapshot
    :workflow-id workflow-id
    :owner-id owner-id
-   :wake-version wake-version
-   :claim claim
    :iterations 0})
 
 (defn done?
@@ -302,14 +300,19 @@
   ([machine command emissions]
    {:machine machine :command command :emissions (vec emissions)}))
 
+(defn- drive-state
+  "Keep claim identity and replay budget; discard the previous pass's payloads."
+  [machine]
+  (select-keys machine [:workflow-id :owner-id :iterations]))
+
 (defn- reload
   [machine]
-  (response (assoc machine :phase :load-snapshot)
+  (response (assoc (drive-state machine) :phase :load-snapshot)
             {:op :load-snapshot :workflow-id (:workflow-id machine)}))
 
 (defn- finish
   [machine value]
-  (response (assoc machine :phase :done :result value)
+  (response (assoc (drive-state machine) :phase :done :result value)
             {:op :return :value value}))
 
 (defn- replay-command
@@ -320,21 +323,11 @@
              :snapshot snapshot}))
 
 (defn- commit-command
-  ([machine phase transition]
-   (commit-command machine phase transition []))
-  ([machine phase transition emissions]
-   (response (assoc machine :phase phase :transition transition)
-             {:op :commit-transition
-              :transition transition}
-             emissions)))
-
-(defn- terminal-close-tree-command
-  [machine transition result]
-  (response (assoc machine
-                   :phase :load-close-tree
-                   :terminal-transition transition
-                   :terminal-result result)
-            {:op :load-close-tree :workflow-id (:workflow-id machine)}))
+  "Store the successful continuation as data; all commits share failure handling."
+  [machine transition after-commit emissions]
+  (response (assoc machine :phase :commit :after-commit after-commit)
+            {:op :commit-transition :transition transition}
+            emissions))
 
 (defn- effect-command
   [machine effect]
@@ -345,54 +338,35 @@
     (response (assoc machine :phase :effect :effect effect)
               {:op op
                :workflow-id (:workflow-id machine)
-               :effect effect
-               :wake-version (:effect-wake-version machine)})))
-
-(defn- conflict?
-  [result]
-  (contains? #{:wake-raced :conflict} (:commit-status result)))
+               :effect effect})))
 
 (defn- interrupted-result
   [machine]
   {:status :interrupted :workflow-id (:workflow-id machine)})
 
-(defn- commit-interrupted?
-  [result]
-  (contains? #{:not-owner :not-running :terminal} (:commit-status result)))
-
 (defn- run-plan
-  "Advance a normalized replay plan.  The adapter uses the following shapes:
-
-    {:kind :continue :transition transition}
-    {:kind :park :transition transition :result result}
-    {:kind :effect :effect effect :pre-transition transition}
-    {:kind :terminal :transition transition :result result}
-    {:kind :return :result result}
-
-  `transition` is exactly the IFsmStore `commit-transition!` input.  The FSM
-  only selects ordering and retry-on-conflict behavior; backend details remain
-  data in the transition."
+  "Dispatch a reducer-owned plan, preserving commit-before-effect ordering."
   [machine plan]
   (case (:kind plan)
     :continue
-    (commit-command machine :commit-continue (:transition plan) (:emissions plan))
+    (commit-command machine (:transition plan)
+                    (cond-> {:op :reload}
+                      (seq (get-in plan [:transition :create-workflows]))
+                      (assoc :creates? true))
+                    (:emissions plan))
 
     :park
-    (commit-command (assoc machine :park-result (:result plan))
-                    :commit-park (:transition plan) (:emissions plan))
+    (commit-command machine (:transition plan)
+                    {:op :return :value {:status :parked :workflow-id (:workflow-id machine)}}
+                    (:emissions plan))
 
     :effect
-    (commit-command (assoc machine :next-effect (:effect plan))
-                    :commit-pre-effect (:pre-transition plan) (:emissions plan))
+    (commit-command machine (:pre-transition plan)
+                    {:op :effect :effect (:effect plan)} (:emissions plan))
 
     :terminal
-    (if-let [terminal-input (:terminal-input plan)]
-      (response (assoc machine
-                       :phase :load-close-tree
-                       :terminal-input terminal-input
-                       :terminal-result (:result plan))
-                {:op :load-close-tree :workflow-id (:workflow-id machine)})
-      (terminal-close-tree-command machine (:transition plan) (:result plan)))
+    (response (assoc machine :phase :load-close-tree :terminal-input (:terminal-input plan))
+              {:op :load-close-tree :workflow-id (:workflow-id machine)})
 
     :return
     (finish machine (:result plan))
@@ -400,16 +374,39 @@
     (throw (ex-info "Unknown replay plan" {:plan plan}))))
 
 (defn- terminal-replay
-  [machine status pending-events payload]
+  [status pending-events payload]
   {:kind :terminal
-   :result (cond-> {:status status :workflow-id (:workflow-id machine)}
-             (= :completed status) (assoc :result payload)
-             (not= :completed status) (assoc :error payload))
-   :terminal-input {:snapshot (:snapshot machine)
-                    :now-ms (:now-ms machine)
-                    :status status
-                    :pending-events pending-events
-                    :payload payload}})
+   :terminal-input {:status status :pending-events pending-events :payload payload}})
+
+(defn- commit-result
+  [machine result]
+  (let [{:keys [op value effect creates?] :as after-commit} (:after-commit machine)
+        machine (dissoc machine :after-commit)]
+    (case (:commit-status result)
+      :committed
+      (case op
+        :reload (reload machine)
+        :effect (effect-command machine effect)
+        :return (finish machine value)
+        (throw (ex-info "Unknown commit continuation" {:after-commit after-commit})))
+
+      (:conflict :wake-raced)
+      (reload machine)
+
+      (:not-owner :not-running :terminal)
+      (finish machine (interrupted-result machine))
+
+      :creation-conflict
+      (if creates?
+        (run-plan machine
+                  (terminal-replay :failed []
+                                   {:type "intemporal/ChildIdConflict"
+                                    :message "Child workflow ID belongs to another creation"
+                                    :data {:error/type :intemporal/child-id-conflict
+                                           :workflow-id (:workflow-id machine)}}))
+        (throw (ex-info "Creation conflict without child creation" {:result result})))
+
+      (throw (ex-info "Unknown FSM commit result" {:result result})))))
 
 (defn- retry-pending?
   [attempt now-ms]
@@ -423,8 +420,8 @@
         base (assoc (select-keys machine [:workflow-id :owner-id])
                     :kind :continue :events (vec pending-events))
         suspension #(suspension-plan (select-keys machine [:workflow-id :owner-id])
-                                      snapshot now-ms suspension-type suspension-data
-                                      pending-events)]
+                                     snapshot now-ms suspension-type suspension-data
+                                     pending-events)]
     (cond
       (seq pending-creations)
       {:kind :continue :transition (assoc base :create-workflows pending-creations)}
@@ -449,16 +446,16 @@
                 plan)))))
 
       (= :completed status)
-      (terminal-replay machine :completed pending-events result)
+      (terminal-replay :completed pending-events result)
 
       (= :cancelled status)
-      (terminal-replay machine :cancelled pending-events
+      (terminal-replay :cancelled pending-events
                        {:type #?(:clj "clojure.lang.ExceptionInfo" :cljs "cljs.core/ExceptionInfo")
                         :message "Workflow cancelled"
                         :data {:workflow-id (:workflow-id machine)}})
 
       (= :failed status)
-      (terminal-replay machine :failed pending-events error)
+      (terminal-replay :failed pending-events error)
 
       (= :interrupted status)
       {:kind :return :result (interrupted-result machine)}
@@ -485,191 +482,76 @@
                         :kind :continue :events events)
      :emissions (when retry? [{:event :retry-parked :seq seq :retry-at (:retry-at outcome)}])}))
 
+(def ^:private active-phases
+  #{:load-snapshot :replay :commit :effect :load-close-tree})
+
 (defn step
-  "Reduce `machine` with one normalized interpreter input.
+  "Reduce a machine with one interpreter input, emitting a command as data.
 
-  Commands emitted by this function are data.  In particular, a command never
-  closes over a store, executor, workflow function, current time, or observer.
-  The interpreter supplies those capabilities and sends its result back as one
-  of the documented `:type` values below.
-
-  A transition conflict or wake race always reloads the snapshot and replans.
-  Infrastructure failures are normalized by the interpreter as `:interrupted`,
-  which returns the claim to the scheduler instead of terminally failing user
-  workflow code."
+  Replay, store, executor, and clock access remain in the interpreter.
+  Commit conflicts reload and replan; ownership loss interrupts the drive."
   [machine {:keys [type] :as input}]
   (when-not (map? machine)
     (throw (ex-info "FSM machine must be a map" {:machine machine})))
-  (case (:phase machine)
-    :load-snapshot
-    (case type
-      :begin
-      (response machine {:op :load-snapshot :workflow-id (:workflow-id machine)})
+  (let [phase (:phase machine)]
+    (cond
+      (= :done phase)
+      (response machine {:op :return :value (:result machine)})
 
-      :snapshot-loaded
-      (let [snapshot (:snapshot input)]
-        (cond
-          (nil? snapshot)
-          (finish machine {:status :not-found :workflow-id (:workflow-id machine)})
+      (not (contains? active-phases phase))
+      (throw (ex-info "Unknown FSM phase" {:machine machine :input input}))
 
-          (terminal-status? (:status snapshot))
-          (finish machine {:status (:status snapshot)
-                           :workflow-id (:workflow-id machine)
-                           :snapshot snapshot})
-
-          :else
-          (replay-command (assoc machine :wake-version (:wake-version snapshot))
-                          snapshot)))
-
-      :shutdown
+      ;; Every active phase accepts shutdown; done keeps its original result.
+      (= :shutdown type)
       (finish machine (interrupted-result machine))
 
-      (throw (ex-info "Unexpected FSM input while loading snapshot"
-                      {:phase (:phase machine) :input input})))
+      :else
+      (case [phase type]
+        [:load-snapshot :begin]
+        (reload machine)
 
-    :replay
-    (case type
-      :replay-returned
-      (let [machine (-> machine (update :iterations inc)
-                        (assoc :now-ms (:now-ms input)))
-            replay (:replay input)
-            plan (or (:plan replay) (replay-plan machine replay))]
-        (if plan
-          (run-plan machine plan)
-          (throw (ex-info "Unknown replay result" {:replay replay}))))
+        [:load-snapshot :snapshot-loaded]
+        (let [snapshot (:snapshot input)]
+          (cond
+            (nil? snapshot)
+            (finish machine {:status :not-found :workflow-id (:workflow-id machine)})
 
-      :shutdown
-      (finish machine (interrupted-result machine))
+            (terminal-status? (:status snapshot))
+            (finish machine {:status (:status snapshot)
+                             :workflow-id (:workflow-id machine)
+                             :snapshot snapshot})
 
-      (throw (ex-info "Unexpected FSM input while replaying"
-                      {:phase (:phase machine) :input input})))
+            :else
+            (replay-command machine snapshot)))
 
-    :commit-continue
-    (case type
-      :commit-result
-      (let [result (:result input)]
-        (cond
-          (= :committed (:commit-status result))
-          (reload machine)
+        [:replay :replay-returned]
+        (let [machine (-> machine (update :iterations inc)
+                          (assoc :now-ms (:now-ms input)))
+              replay (:replay input)]
+          (if-let [plan (replay-plan machine replay)]
+            (run-plan machine plan)
+            (throw (ex-info "Unknown replay result" {:replay replay}))))
 
-          (= :creation-conflict (:commit-status result))
-          (run-plan machine
-                    (terminal-replay machine :failed []
-                                     {:type "intemporal/ChildIdConflict"
-                                      :message "Child workflow ID belongs to another creation"
-                                      :data {:error/type :intemporal/child-id-conflict
-                                             :workflow-id (:workflow-id machine)}}))
+        [:commit :commit-result]
+        (commit-result machine (:result input))
 
-          (conflict? result) (reload machine)
-          (commit-interrupted? result) (finish machine (interrupted-result machine))
-          :else (throw (ex-info "Unknown FSM commit result" {:result result}))))
+        [:effect :effect-result]
+        (let [result (:result input)
+              {:keys [transition emissions]}
+              (if (:outcome result) (activity-outcome machine result) result)]
+          (if transition
+            (commit-command (dissoc machine :effect) transition {:op :reload} emissions)
+            (throw (ex-info "Effect result needs an outcome or transition" {:result result}))))
 
-      :shutdown (finish machine (interrupted-result machine))
-      (throw (ex-info "Unexpected FSM input while continuing" {:input input})))
+        [:effect :interrupted]
+        (finish machine (interrupted-result machine))
 
-    :commit-park
-    (case type
-      :commit-result
-      (let [result (:result input)]
-        (cond
-          (= :committed (:commit-status result))
-          (finish machine (or (:park-result machine)
-                              {:status :parked :workflow-id (:workflow-id machine)}))
+        [:load-close-tree :close-tree-loaded]
+        (let [{:keys [status pending-events payload]} (:terminal-input machine)
+              plan (terminal-plan (select-keys machine [:workflow-id :owner-id])
+                                  (:snapshot machine) (:tree input) (:now-ms machine)
+                                  status pending-events payload)]
+          (commit-command (dissoc machine :terminal-input) (:transition plan)
+                          {:op :return :value (:result plan)} (:emissions plan)))
 
-          (conflict? result) (reload machine)
-          (commit-interrupted? result) (finish machine (interrupted-result machine))
-          :else (throw (ex-info "Unknown FSM park result" {:result result}))))
-
-      :shutdown (finish machine (interrupted-result machine))
-      (throw (ex-info "Unexpected FSM input while parking" {:input input})))
-
-    :commit-pre-effect
-    (case type
-      :commit-result
-      (let [result (:result input)]
-        (cond
-          (= :committed (:commit-status result))
-          (effect-command (assoc machine :effect-wake-version
-                                 (get-in result [:state :wake-version]))
-                          (:next-effect machine))
-
-          (conflict? result) (reload machine)
-          (commit-interrupted? result) (finish machine (interrupted-result machine))
-          :else (throw (ex-info "Unknown FSM pre-effect result" {:result result}))))
-
-      :shutdown (finish machine (interrupted-result machine))
-      (throw (ex-info "Unexpected FSM input before effect" {:input input})))
-
-    :effect
-    (case type
-      :effect-result
-      (let [result (:result input)
-            {:keys [transition retry-plan emissions]}
-            (if (:outcome result) (activity-outcome machine result) result)]
-        (cond
-          transition (commit-command machine :commit-effect transition emissions)
-          retry-plan (run-plan machine retry-plan)
-          :else (throw (ex-info "Effect result needs transition or retry-plan"
-                         {:result (:result input)}))))
-
-      :interrupted
-      (finish machine (interrupted-result machine))
-
-      :shutdown
-      (finish machine (interrupted-result machine))
-
-      (throw (ex-info "Unexpected FSM input while executing effect" {:input input})))
-
-    :commit-effect
-    (case type
-      :commit-result
-      (let [result (:result input)]
-        (cond
-          (= :committed (:commit-status result))
-          (reload machine)
-
-          (conflict? result) (reload machine)
-          (commit-interrupted? result) (finish machine (interrupted-result machine))
-          :else (throw (ex-info "Unknown FSM effect result" {:result result}))))
-
-      :shutdown (finish machine (interrupted-result machine))
-      (throw (ex-info "Unexpected FSM input after effect" {:input input})))
-
-    :load-close-tree
-    (case type
-      :close-tree-loaded
-      (if-let [{:keys [snapshot now-ms status pending-events payload]}
-               (:terminal-input machine)]
-        (let [plan (terminal-plan (select-keys machine [:workflow-id :owner-id])
-                                  snapshot (:tree input) now-ms status
-                                  pending-events payload)]
-          (commit-command (assoc machine :terminal-plan plan)
-                          :commit-terminal (:transition plan) (:emissions plan)))
-        (let [transition (merge (:terminal-transition machine)
-                                {:close-actions (:close-actions input)
-                                 :expected-related-revisions
-                                 (:expected-related-revisions input)})]
-          (commit-command machine :commit-terminal transition)))
-
-      :shutdown (finish machine (interrupted-result machine))
-      (throw (ex-info "Unexpected FSM input while loading close tree" {:input input})))
-
-    :commit-terminal
-    (case type
-      :commit-result
-      (let [result (:result input)]
-        (cond
-          (= :committed (:commit-status result))
-          (finish machine (:terminal-result machine))
-
-          (conflict? result) (reload machine)
-          (commit-interrupted? result) (finish machine (interrupted-result machine))
-          :else (throw (ex-info "Unknown FSM terminal result" {:result result}))))
-
-      :shutdown (finish machine (interrupted-result machine))
-      (throw (ex-info "Unexpected FSM input while terminally committing" {:input input})))
-
-    :done
-    (response machine {:op :return :value (:result machine)})
-
-    (throw (ex-info "Unknown FSM phase" {:machine machine :input input}))))
+        (throw (ex-info "Unexpected FSM input" {:phase phase :input input}))))))

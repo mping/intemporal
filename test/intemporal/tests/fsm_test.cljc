@@ -17,97 +17,251 @@
                :signals {}
                :history []})
 
-(deftest snapshot-to-park-command-trace
-  (testing "the reducer emits one command at a time and parks only after commit"
-    (let [m0 (fsm/start claim)
-          r0 (fsm/step m0 {:type :begin})
-          r1 (fsm/step (:machine r0) {:type :snapshot-loaded :snapshot snapshot})
-          transition {:workflow-id "workflow"
-                      :owner-id "engine-a"
-                      :kind :park
-                      :expected-wake-version 4
-                      :events []
-                      :next-run-at 100}
-          r2 (fsm/step (:machine r1)
-                       {:type :replay-returned
-                        :replay {:status :suspended
-                                 :plan {:kind :park
-                                        :transition transition
-                                        :result {:status :parked
-                                                 :reason :timer
-                                                 :workflow-id "workflow"}}}})
-          r3 (fsm/step (:machine r2) {:type :commit-result
-                                      :result {:commit-status :committed}})]
-      (is (= {:op :load-snapshot :workflow-id "workflow"} (:command r0)))
-      (is (= :invoke-replay (get-in r1 [:command :op])))
-      (is (= {:op :commit-transition :transition transition} (:command r2)))
-      (is (= {:op :return
-              :value {:status :parked :reason :timer :workflow-id "workflow"}}
-             (:command r3)))
-      (is (fsm/done? (:machine r3))))))
+(def ^:private close-tree
+  {:workflow-id "workflow" :revision 3 :status :running
+   :next-terminal-seq 9
+   :children [{:workflow-id "child" :revision 2 :status :running
+               :next-terminal-seq 1 :policy :terminate :children []}]})
 
-(deftest effect-is-preceded-by-a-durable-commit
-  (let [m0 (fsm/start claim)
-        r0 (fsm/step m0 {:type :begin})
-        r1 (fsm/step (:machine r0) {:type :snapshot-loaded :snapshot snapshot})
-        pre {:workflow-id "workflow" :owner-id "engine-a" :kind :continue :events []}
-        effect {:kind :activity :activity-name "example/activity" :args [1]}
-        r2 (fsm/step (:machine r1)
-                     {:type :replay-returned
-                      :replay {:status :suspended
-                               :plan {:kind :effect :pre-transition pre :effect effect}}})
-        r3 (fsm/step (:machine r2) {:type :commit-result
-                                    :result {:commit-status :committed}})
-        outcome {:workflow-id "workflow" :owner-id "engine-a"
-                 :kind :continue :events [{:event-type :activity-completed :seq 0}]}
-        r4 (fsm/step (:machine r3) {:type :effect-result
-                                    :result {:transition outcome}})]
-    (is (= :commit-transition (get-in r2 [:command :op])))
-    (is (= :execute-activity (get-in r3 [:command :op])))
-    (is (= {:op :commit-transition :transition outcome} (:command r4)))))
+(defn- advance
+  [response input]
+  (fsm/step (:machine response) input))
 
-(deftest conflicts-reload-instead-of-applying-a-stale-plan
-  (let [m0 (fsm/start claim)
-        r0 (fsm/step m0 {:type :begin})
-        r1 (fsm/step (:machine r0) {:type :snapshot-loaded :snapshot snapshot})
-        r2 (fsm/step (:machine r1)
-                     {:type :replay-returned
-                      :replay {:status :suspended
-                               :plan {:kind :continue
-                                      :transition {:workflow-id "workflow"
-                                                   :owner-id "engine-a"
-                                                   :kind :continue
-                                                   :events []}}}})
-        r3 (fsm/step (:machine r2) {:type :commit-result
-                                    :result {:commit-status :wake-raced}})]
-    (is (= {:op :load-snapshot :workflow-id "workflow"} (:command r3)))
-    (is (= :load-snapshot (get-in r3 [:machine :phase])))))
+(defn- begin-replay
+  []
+  (-> (fsm/step (fsm/start claim) {:type :begin})
+      (advance {:type :snapshot-loaded :snapshot snapshot})))
 
-(deftest terminal-commit-loads-the-complete-close-tree-first
-  (let [m0 (fsm/start claim)
-        r0 (fsm/step m0 {:type :begin})
-        r1 (fsm/step (:machine r0) {:type :snapshot-loaded :snapshot snapshot})
-        terminal {:workflow-id "workflow" :owner-id "engine-a"
-                  :kind :terminal :events [{:event-type :workflow-completed :seq 0}]
-                  :terminal-status :completed}
-        r2 (fsm/step (:machine r1)
-                     {:type :replay-returned
-                      :replay {:status :completed
-                               :plan {:kind :terminal
-                                      :transition terminal
-                                      :result {:status :completed
-                                               :workflow-id "workflow"
-                                               :result :done}}}})
-        r3 (fsm/step (:machine r2)
-                     {:type :close-tree-loaded
-                      :close-actions [{:op :terminate :workflow-id "child"}]
-                      :expected-related-revisions {"workflow" 3 "child" 2}})]
-    (is (= {:op :load-close-tree :workflow-id "workflow"} (:command r2)))
-    (is (= :commit-transition (get-in r3 [:command :op])))
-    (is (= [{:op :terminate :workflow-id "child"}]
-           (get-in r3 [:command :transition :close-actions])))
-    (is (= {"workflow" 3 "child" 2}
-           (get-in r3 [:command :transition :expected-related-revisions])))))
+(defn- replay
+  [result]
+  (advance (begin-replay)
+           {:type :replay-returned :replay result :now-ms 10}))
+
+(defn- committed
+  [response]
+  (advance response {:type :commit-result :result {:commit-status :committed}}))
+
+(defn- timer-replay
+  [fire-at]
+  {:status :suspended :suspension-type :timer
+   :suspension-data {:seq 0 :fire-at fire-at}})
+
+(defn- activity-replay
+  []
+  {:status :suspended :suspension-type :activity
+   :suspension-data {:seq 0 :activity-name "example/activity" :args [1]}
+   :pending-events [{:event-type :activity-scheduled :seq 0}]})
+
+(defn- terminal-commit
+  [result]
+  (advance (replay result) {:type :close-tree-loaded :tree close-tree}))
+
+(defn- outcome-commit
+  []
+  (-> (replay (activity-replay))
+      committed
+      (advance {:type :effect-result
+                :result {:outcome {:status :success :result :ok :attempts 1 :duration 2}
+                         :now-ms 12}})))
+
+;; Exercise interpreter inputs so traces cover planning as well as dispatch.
+(deftest snapshot-to-park-trace
+  (let [r0 (fsm/step (fsm/start claim) {:type :begin})
+        r1 (advance r0 {:type :snapshot-loaded :snapshot snapshot})
+        r2 (advance r1 {:type :replay-returned :now-ms 10 :replay (timer-replay 100)})
+        r3 (committed r2)]
+    (is (= {:op :load-snapshot :workflow-id "workflow"} (:command r0)))
+    (is (= :invoke-replay (get-in r1 [:command :op])))
+    (is (= {:op :commit-transition
+            :transition {:workflow-id "workflow" :owner-id "engine-a"
+                         :kind :park :expected-wake-version 4
+                         :events [] :next-run-at 100}}
+           (:command r2)))
+    (is (= {:op :return :value {:status :parked :workflow-id "workflow"}}
+           (:command r3)))
+    (is (fsm/done? (:machine r3)))))
+
+(deftest effect-commit-order
+  (let [pre (replay (activity-replay))
+        effect (committed pre)
+        outcome (outcome-commit)]
+    (is (= :commit-transition (get-in pre [:command :op])))
+    (is (= [{:event-type :activity-scheduled :seq 0}]
+           (get-in pre [:command :transition :events])))
+    (is (= :execute-activity (get-in effect [:command :op])))
+    (is (= {:kind :activity :suspension (:suspension-data (activity-replay))}
+           (get-in effect [:command :effect])))
+    (is (= :commit-transition (get-in outcome [:command :op])))
+    (is (= [{:event-type :activity-completed :seq 0 :activity-name "example/activity"
+             :result :ok :attempts 1 :duration-ms 2 :timestamp 12}]
+           (get-in outcome [:command :transition :events])))
+    (is (= :load-snapshot (get-in (committed outcome) [:command :op])))))
+
+(deftest terminal-close-trace
+  (doseq [status [:completed :failed :cancelled]]
+    (let [r0 (replay {:status status :result :done :error {:message "failed"}})
+          r1 (advance r0 {:type :close-tree-loaded :tree close-tree})
+          r2 (committed r1)]
+      (is (= {:op :load-close-tree :workflow-id "workflow"} (:command r0)))
+      (is (= :commit-transition (get-in r1 [:command :op])))
+      (is (= [{:op :terminate :workflow-id "child" :terminal-status :terminated
+               :events [{:event-type :workflow-terminated :seq 1
+                         :workflow-id "child" :timestamp 10}]}]
+             (get-in r1 [:command :transition :close-actions])))
+      (is (= {"workflow" 3 "child" 2}
+             (get-in r1 [:command :transition :expected-related-revisions])))
+      (is (= status (get-in r1 [:command :transition :terminal-status])))
+      (is (= status (get-in r2 [:command :value :status])))
+      (is (= :return (get-in r2 [:command :op])))
+      (is (= :workflow-terminal (get-in r1 [:emissions 0 :event]))))))
+
+(defn- commit-cases
+  []
+  {:continue (replay (timer-replay 5))
+   :creation (replay {:status :completed :pending-creations [{:workflow-id "child"}]})
+   :park (replay (timer-replay 100))
+   :pre-effect (replay (activity-replay))
+   :effect (outcome-commit)
+   :terminal (terminal-commit {:status :completed :result :done})})
+
+(deftest commit-result-matrix
+  (doseq [[kind response] (commit-cases)]
+    (testing (name kind)
+      (doseq [status [:conflict :wake-raced]]
+        (let [result (advance response {:type :commit-result :result {:commit-status status}})]
+          (is (= {:op :load-snapshot :workflow-id "workflow"} (:command result)))
+          (is (empty? (:emissions result)))))
+      (doseq [status [:not-owner :not-running :terminal]]
+        (is (= {:op :return :value {:status :interrupted :workflow-id "workflow"}}
+               (:command (advance response {:type :commit-result
+                                            :result {:commit-status status}})))))
+      (is (= (case kind
+               (:continue :creation :effect) :load-snapshot
+               :pre-effect :execute-activity
+               (:park :terminal) :return)
+             (get-in (committed response) [:command :op])))
+      (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs cljs.core/ExceptionInfo)
+                   (advance response {:type :commit-result
+                                      :result {:commit-status :unknown}}))))))
+
+(deftest creation-conflict-trace
+  (let [r0 (:creation (commit-cases))
+        r1 (advance r0 {:type :commit-result :result {:commit-status :creation-conflict}})
+        r2 (advance r1 {:type :close-tree-loaded :tree close-tree})
+        r3 (committed r2)]
+    (is (= :load-close-tree (get-in r1 [:command :op])))
+    (is (= :failed (get-in r2 [:command :transition :terminal-status])))
+    (is (nil? (get-in r2 [:command :transition :create-workflows])))
+    (is (= :intemporal/child-id-conflict
+           (get-in r3 [:command :value :error :data :error/type])))))
+
+(deftest async-commit-trace
+  (let [runnable {:activity-name "example/activity" :activity-seq 0 :handle-seq 1}
+        pre (replay {:status :suspended :pending-asyncs [runnable]})
+        effect (committed pre)
+        transition {:workflow-id "workflow" :owner-id "engine-a" :kind :continue
+                    :events [{:event-type :async-completed :seq 1 :result :ok}]}
+        outcome (advance effect {:type :effect-result :result {:transition transition}})]
+    (is (= :commit-transition (get-in pre [:command :op])))
+    (is (= :execute-async (get-in effect [:command :op])))
+    (is (= [runnable] (get-in effect [:command :effect :runnable])))
+    (is (= transition (get-in outcome [:command :transition])))
+    (is (= :load-snapshot (get-in (committed outcome) [:command :op])))))
+
+(deftest retry-outcome-before-park
+  (let [attempt {:event-type :activity-attempt-failed :seq 0 :attempts 1
+                 :will-retry true :retry-at 30}
+        effect (committed (replay (activity-replay)))
+        outcome (advance effect {:type :effect-result
+                                 :result {:now-ms 12
+                                          :outcome {:status :retry-scheduled :retry-at 30
+                                                    :attempt-event attempt}}})
+        reloaded (committed outcome)
+        retry (-> reloaded
+                  (advance {:type :snapshot-loaded :snapshot (assoc snapshot :history [attempt])})
+                  (advance {:type :replay-returned :now-ms 12
+                            :replay (assoc-in (activity-replay)
+                                              [:suspension-data :attempt-state] attempt)}))]
+    (is (= :continue (get-in outcome [:command :transition :kind])))
+    (is (= [attempt] (get-in outcome [:command :transition :events])))
+    (is (= :park (get-in retry [:command :transition :kind])))
+    (is (= 30 (get-in retry [:command :transition :next-run-at])))))
+
+(deftest shutdown-and-done
+  (let [active (concat [(fsm/step (fsm/start claim) {:type :begin})
+                       (begin-replay)
+                       (committed (replay (activity-replay)))
+                       (replay {:status :completed :result :done})]
+                      (vals (commit-cases)))]
+    (doseq [response active]
+      (is (= {:op :return :value {:status :interrupted :workflow-id "workflow"}}
+             (:command (advance response {:type :shutdown}))))))
+  (let [done (committed (terminal-commit {:status :completed :result :done}))]
+    (doseq [input [{:type :shutdown} {:type :begin} {:type :unknown}]]
+      (is (= (:command done) (:command (advance done input)))))))
+
+(deftest unified-commit-and-reload
+  (doseq [[kind response] (commit-cases)]
+    (testing (name kind)
+      (is (= :commit (get-in response [:machine :phase])))
+      (let [reloaded (advance response {:type :commit-result
+                                       :result {:commit-status :conflict}})]
+        (is (= {:phase :load-snapshot :workflow-id "workflow"
+                :owner-id "engine-a" :iterations 1}
+               (:machine reloaded)))))))
+
+(deftest reject-unused-input-paths
+  (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs cljs.core/ExceptionInfo)
+               (replay {:plan {:kind :return :result :bypass}})))
+  (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs cljs.core/ExceptionInfo)
+               (advance (committed (replay (activity-replay)))
+                        {:type :effect-result
+                         :result {:retry-plan {:kind :return :result :bypass}}})))
+  (doseq [[kind response] (dissoc (commit-cases) :creation)]
+    (testing (name kind)
+      (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs cljs.core/ExceptionInfo)
+                   (advance response {:type :commit-result
+                                      :result {:commit-status :creation-conflict}})))))
+  (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs cljs.core/ExceptionInfo)
+               (fsm/step {:phase :unknown} {:type :shutdown}))))
+
+(deftest terminal-conflict-replans
+  (let [old (terminal-commit {:status :completed :result :old})
+        reloaded (advance old {:type :commit-result :result {:commit-status :conflict}})
+        snapshot (assoc snapshot :revision 8 :parent {:workflow-id "parent" :seq 4})
+        replayed (-> reloaded
+                     (advance {:type :snapshot-loaded :snapshot snapshot})
+                     (advance {:type :replay-returned :now-ms 20
+                               :replay {:status :failed :error {:message "new"}}}))
+        terminal (advance replayed {:type :close-tree-loaded
+                                    :tree (assoc close-tree :revision 8 :next-terminal-seq 12)})
+        transition (get-in terminal [:command :transition])]
+    (is (= 2 (get-in terminal [:machine :iterations])))
+    (is (= {:event-type :workflow-failed :seq 12 :timestamp 20 :error {:message "new"}}
+           (last (:events transition))))
+    (is (= 8 (get-in transition [:expected-related-revisions "workflow"])))
+    (is (= "parent" (get-in transition [:parent-notification :workflow-id])))
+    (is (= {:status :failed :workflow-id "workflow" :error {:message "new"}}
+           (get-in (committed terminal) [:command :value])))))
+
+(deftest input-boundaries
+  (doseq [status [nil :completed :failed :cancelled :terminated]]
+    (let [response (fsm/step (fsm/start claim)
+                             {:type :snapshot-loaded
+                              :snapshot (when status (assoc snapshot :status status))})]
+      (is (= :return (get-in response [:command :op])))
+      (is (= (or status :not-found) (get-in response [:command :value :status])))))
+  (is (= :interrupted (get-in (replay {:status :interrupted}) [:command :value :status])))
+  (is (= :interrupted
+         (get-in (advance (committed (replay (activity-replay))) {:type :interrupted})
+                 [:command :value :status])))
+  (doseq [response [(fsm/step (fsm/start claim) {:type :begin})
+                    (begin-replay)
+                    (replay (timer-replay 100))
+                    (committed (replay (activity-replay)))
+                    (replay {:status :completed :result :done})]]
+    (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs cljs.core/ExceptionInfo)
+                 (advance response {:type :unknown})))))
 
 (deftest signal-plan-selects-and-consumes-the-exact-snapshot-envelope
   (let [snapshot (assoc snapshot :signals {"approve"

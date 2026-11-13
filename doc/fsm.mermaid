@@ -1,0 +1,77 @@
+%% Current six-phase FSM in intemporal.internal.fsm.
+stateDiagram-v2
+    direction TB
+
+    [*] --> active : start(claim)
+
+    state "Claimed workflow drive" as active {
+        state "load-snapshot" as snapshot
+        state "replay" as replay
+        state "commit" as commit
+        state "effect" as effect
+        state "load-close-tree" as close_tree
+
+        [*] --> snapshot
+        snapshot --> snapshot : begin / load-snapshot
+        snapshot --> replay : snapshot-loaded [nonterminal] / invoke-replay
+
+        replay --> commit : replay-returned [continue] / commit-transition, then reload
+        replay --> commit : replay-returned [park] / commit-transition, then return parked
+        replay --> commit : replay-returned [effect] / commit-transition, then execute effect
+        replay --> close_tree : replay-returned [terminal] / load-close-tree
+
+        commit --> snapshot : committed [then reload] / load-snapshot
+        commit --> effect : committed [then execute effect] / execute-activity or execute-async
+        commit --> snapshot : conflict or wake-raced / discard plan, load-snapshot
+        commit --> close_tree : creation-conflict [child creation] / plan failed ChildIdConflict, load-close-tree
+
+        effect --> commit : effect-result / commit outcome, then reload
+        close_tree --> commit : close-tree-loaded / commit terminal transition, then return terminal result
+    }
+
+    state "done" as done
+
+    snapshot --> done : snapshot-loaded [missing] / return not-found
+    snapshot --> done : snapshot-loaded [terminal] / return status and snapshot
+    replay --> done : replay-returned [interrupted] / return interrupted
+    commit --> done : committed [then return] / return stored continuation result
+    commit --> done : not-owner, not-running, terminal / return interrupted
+    effect --> done : interrupted / return interrupted
+    active --> done : shutdown in any active phase / return interrupted
+    done --> done : any input / return stored result
+
+    note right of replay
+        Derive plans from replay outcomes; no supplied plan override.
+        Preserve priority: child creations, async batches,
+        terminal outcomes, interruption, suspension.
+    end note
+
+    note right of commit
+        One commit handler; continuation is data:
+        reload, execute effect, or return result.
+        Edge statuses come from commit-result.
+        Child creation retains its conflict-specific failure path.
+        Deliver emissions only after successful commit.
+    end note
+
+    note right of effect
+        Execute only after the pre-effect commit succeeds.
+        Persist outcomes before replay can plan a guarded park.
+    end note
+
+    note right of close_tree
+        One terminal-planning path using the supplied tree.
+        Commit terminal events, child close actions, and parent
+        notification atomically with related revision checks.
+    end note
+
+    note right of snapshot
+        Construction emits no command; begin requests the snapshot.
+        Reloads clear phase-specific payloads and request a fresh snapshot.
+        Parking uses the snapshot wake-version guard.
+    end note
+
+    note right of done
+        Ends this claim's drive; parked workflows can resume later.
+        Unexpected inputs, results, or phases still throw.
+    end note
