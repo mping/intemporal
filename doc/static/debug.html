@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Intemporal · Workflow debugger</title>
+  <style>
+    :root {color-scheme: dark; --bg:#10151d; --panel:#19212c; --line:#344254; --muted:#a5b3c4; --ink:#edf2f8; --accent:#6ee7bf; font:15px/1.5 system-ui,sans-serif}
+    * {box-sizing:border-box} body {margin:0;background:var(--bg);color:var(--ink)}
+    main {max-width:1440px;margin:auto;padding:28px} a {color:var(--accent)}
+    header {display:flex;justify-content:space-between;align-items:baseline;gap:20px}
+    h1 {font-size:28px;margin:0} h2 {font-size:17px;margin:0 0 12px} p {margin:8px 0}
+    .eyebrow {font:12px monospace;letter-spacing:.12em;color:var(--accent)}
+    .muted,small {color:var(--muted)} .panel {background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px;margin-top:18px}
+    .toolbar {display:flex;align-items:end;flex-wrap:wrap;gap:12px} label {display:block;font-size:12px;color:var(--muted)}
+    button,select {font:inherit;border:1px solid var(--line);border-radius:6px;padding:9px 13px;color:var(--ink);background:#243143}
+    button {cursor:pointer} button:hover:enabled {border-color:var(--accent)} button:disabled {opacity:.4;cursor:default}
+    button:focus-visible,select:focus-visible,summary:focus-visible {outline:2px solid var(--accent);outline-offset:3px}
+    #step {background:var(--accent);color:#10251e;font-weight:700;min-width:100px}
+    .split {display:grid;grid-template-columns:minmax(0,2fr) minmax(260px,1fr);gap:18px}
+    .split>.panel {min-width:0} #message {font-family:monospace;color:var(--accent)}
+    .chips {display:flex;flex-wrap:wrap;gap:8px;margin-top:12px} .chip {font:12px monospace;border:1px solid var(--line);padding:3px 8px;border-radius:20px;color:var(--muted)}
+    .chip.seen {color:var(--accent);border-color:#347862} .scroll {overflow:auto;max-height:520px}
+    table {border-collapse:collapse;width:100%;font-size:12px;text-align:left} th {color:var(--muted);font-weight:500;background:var(--panel);position:sticky;top:0}
+    th,td {padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top} td {font-family:monospace} td.event {white-space:nowrap}
+    tr:last-child td {border-bottom:0} pre {white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;margin:8px 0} summary {cursor:pointer;max-width:360px;overflow-wrap:anywhere}
+    #diagram {overflow-x:auto} #diagram svg {width:100%;min-width:850px;height:auto;min-height:240px} .node rect {fill:#243143;stroke:#66778b;stroke-width:1.5}
+    .node text {fill:var(--ink);font:14px monospace} .node.current rect {fill:#174a3d;stroke:var(--accent);stroke-width:3}
+    .edge path {fill:none;stroke:#728298;stroke-width:1.5} .edge text {fill:var(--muted);font:11px monospace;paint-order:stroke;stroke:var(--panel);stroke-width:4px;stroke-linejoin:round}
+    .edge.current path {stroke:var(--accent);stroke-width:3} .edge.current text {fill:var(--accent)}
+    dl {display:grid;grid-template-columns:auto 1fr;gap:6px 15px;margin:0;font-size:13px} dt {color:var(--muted)} dd {margin:0;overflow-wrap:anywhere;font-family:monospace}
+    .status {font-family:monospace;font-size:12px} .error {color:#ffa8a8} .trace {max-height:220px}
+    footer {margin-top:22px;font-size:12px;color:var(--muted)}
+    @media(max-width:850px) {.split {grid-template-columns:1fr} main {padding:16px} header {display:block} .toolbar>* {flex-grow:1}}
+  </style>
+</head>
+<body>
+<main>
+  <header><div><p class="eyebrow">INTEMPORAL / DEBUG</p><h1>One command at a time.</h1></div><a href="index.html">← Demos</a></header>
+  <p class="muted">Real workflows, real persisted events, a manually driven FSM. Nothing advances between clicks.</p>
+  <section class="panel" aria-label="Debugger controls">
+    <div class="toolbar">
+      <div><label for="scenario">Scenario</label><select id="scenario"></select></div>
+      <button id="step" disabled>step</button><button id="reset">Reset</button>
+      <div><label for="target">Control target</label><select id="target"></select></div>
+      <button id="signal">Send signal</button><button id="cancel">Cancel</button><button id="restart">Restart</button>
+    </div>
+    <p id="hint" class="muted"></p>
+    <p id="message" role="status" aria-live="polite">Loading debugger…</p>
+    <small id="deadline"></small>
+    <div id="features" class="chips" aria-label="Observed features"></div>
+  </section>
+  <div class="split">
+    <section class="panel"><h2>Internal FSM <span id="active-id" class="muted"></span></h2><div id="diagram"></div>
+      <small>Highlight = current phase; green edge = last transition. <code>done</code> ends a claim, including a parked claim. Shutdown can end any active phase.</small>
+    </section>
+    <section class="panel"><h2>Live state</h2><div id="state"></div><h2 style="margin-top:22px">Activity executions</h2><div id="counts"></div></section>
+  </div>
+  <section class="panel"><h2>Durable history <span id="event-count" class="muted"></span></h2>
+    <p class="muted">Parent and children, in each workflow’s stored order. Expand a result to inspect the complete event.</p>
+    <div id="history" class="scroll"></div>
+  </section>
+  <section class="panel"><h2>Command trace</h2><div id="trace" class="scroll trace"></div></section>
+  <section class="panel" aria-labelledby="code-heading">
+    <h2 id="code-heading">Scenario code <span id="code-label" class="muted"></span></h2>
+    <pre><code id="scenario-code" class="language-clojure"></code></pre>
+    <details>
+      <summary>Activities and setup — full source</summary>
+      <pre><code id="scenario-source" class="language-clojure"></code></pre>
+    </details>
+  </section>
+  <footer>Demo-only interpreter using the library FSM, store and executor. Restart retains this page’s store; refresh clears it. An effect interrupted before its outcome commit may execute again.</footer>
+</main>
+<script src="js/shared.js"></script>
+<script src="js/debug.js"></script>
+</body>
+</html>
