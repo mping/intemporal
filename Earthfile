@@ -27,7 +27,7 @@ deps:
 
 build-base:
   FROM +deps
-  COPY --dir .clj-kondo build bin dev doc src test resources /build
+  COPY --dir .clj-kondo build bin doc src test resources /build
 
 test-base:
   FROM +build-base
@@ -38,7 +38,7 @@ test-base:
 
 lint:
   FROM +build-base
-  RUN clj-kondo --parallel --lint src test build dev deps.edn resources
+  RUN clj-kondo --parallel --lint src test build deps.edn resources
 build-main:
   FROM +build-base
   RUN clj -T:build compile-main
