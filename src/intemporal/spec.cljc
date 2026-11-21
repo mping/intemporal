@@ -357,6 +357,12 @@
                    ::signals]
           :opt-un [::owner-id ::next-run-at ::parent]))
 (s/def ::maybe-workflow-state (s/nilable ::workflow-state))
+(s/def ::state ::maybe-workflow-state)
+
+(defn- state-on-success?
+  [status-key statuses result]
+  (or (not (contains? statuses (get result status-key)))
+      (some? (:state result))))
 
 (s/def ::snapshot
   (s/and (s/keys :req-un [::workflow-id ::status ::run-state ::revision
@@ -378,8 +384,8 @@
 
 (s/def ::create-status #{:created :exists :conflict})
 (s/def ::create-result
-  (s/keys :req-un [::create-status]
-          :opt-un [::workflow-state]))
+  (s/and (s/keys :req-un [::create-status] :opt-un [::state])
+         #(state-on-success? :create-status #{:created :exists} %)))
 
 (s/def ::signal-consumption
   (s/keys :req-un [::signal-name ::queue-id ::signal-id]))
@@ -422,23 +428,24 @@
                          :not-running :terminal})
 (s/def ::previous-history-revision (s/nilable ::history-revision))
 (s/def ::commit-result
-  (s/keys :req-un [::commit-status]
-          :opt-un [::workflow-state ::previous-history-revision]))
+  (s/and (s/keys :req-un [::commit-status]
+                 :opt-un [::state ::previous-history-revision])
+         #(state-on-success? :commit-status #{:committed} %)))
 
 (s/def ::signal-status #{:accepted :duplicate :conflict :terminal :not-found})
 (s/def ::signal-result
-  (s/keys :req-un [::signal-status]
-          :opt-un [::signal-id ::workflow-state]))
+  (s/and (s/keys :req-un [::signal-status] :opt-un [::signal-id ::state])
+         #(state-on-success? :signal-status #{:accepted} %)))
 
 (s/def ::cancel-status #{:requested :already-requested :terminal :not-found})
 (s/def ::cancel-result
-  (s/keys :req-un [::cancel-status]
-          :opt-un [::workflow-state]))
+  (s/and (s/keys :req-un [::cancel-status] :opt-un [::state])
+         #(state-on-success? :cancel-status #{:requested} %)))
 
 (s/def ::wake-status #{:woken :terminal-or-not-found})
 (s/def ::wake-result
-  (s/keys :req-un [::wake-status]
-          :opt-un [::workflow-state]))
+  (s/and (s/keys :req-un [::wake-status] :opt-un [::state])
+         #(state-on-success? :wake-status #{:woken} %)))
 
 (s/def ::close-tree-node
   (s/keys :req-un [::workflow-id ::revision ::status ::next-terminal-seq]

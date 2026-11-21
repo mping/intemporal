@@ -1,6 +1,7 @@
 (ns intemporal.debug.runtime
   "A manually scheduled interpreter of the production reducer. No engine loop."
   (:require [intemporal.core :as wf]
+            [intemporal.debug.location :as location]
             [intemporal.internal.activity :as activity]
             [intemporal.internal.clock :as clock]
             [intemporal.internal.context :as ctx]
@@ -54,7 +55,7 @@
                        :workflow-id root-id :workflow-fn-name name :args args
                        :timestamp (clock/now-ms)}})
     (atom {:store store :registry reg :protocols protocols :scenario scenario
-           :calls calls :events events :observer obs
+           :calls calls :events events :observer obs :positions (atom {})
            :executor (counted-executor reg calls)
            :generation 0 :busy? false :disposed? false :trace [] :restarts 0})))
 
@@ -73,16 +74,29 @@
   (or (= :runnable run-state)
       (and (= :waiting run-state) next-run-at (<= next-run-at now))))
 
+(defn- source-location [positions response]
+  (let [id (get-in response [:machine :workflow-id])
+        {:keys [line by-seq]} (get positions id)
+        command (:command response)
+        seqs (case (:op command)
+               :execute-activity [(get-in command [:effect :suspension :seq])]
+               :execute-async (map :activity-seq (get-in command [:effect :runnable]))
+               :commit-transition (keep :seq (get-in command [:transition :events]))
+               nil)
+        lines (distinct (keep #(get by-seq %) seqs))]
+    {:workflow-id id :lines (vec (if (seq lines) lines (when line [line])))}))
+
 (defn snapshot
   "UI model: histories and scheduling state are always read from the store."
   [session]
-  (let [{:keys [store active last busy? disposed? fault trace calls events restarts scenario]} @session
+  (let [{:keys [store active last busy? disposed? fault trace calls events restarts scenario positions]} @session
         workflows (snapshots store)
         now (clock/now-ms)
         due (seq (keep :next-run-at workflows))
         ready? (some #(eligible? now %) workflows)
         finished? (every? #(= :terminal (:run-state %)) workflows)]
     {:workflows workflows :active active :last last :trace trace
+     :location (source-location @positions (or active last))
      :calls @calls :events @events :restarts restarts :scenario scenario
      :busy? busy? :fault fault :finished? finished?
      :can-step? (boolean (and (not disposed?) (not busy?) (not fault) (or active ready?)))
@@ -105,7 +119,12 @@
                   {:protocols (:protocols env) :owner-id owner-id
                    :now-ms (clock/now-ms)
                    :cancel-requested? (:cancel-requested? snapshot)})]
-    (binding [ctx/*workflow-context* context]
+    (swap! (:positions env) dissoc id)
+    (binding [ctx/*workflow-context* context
+              location/*record!* (fn [line]
+                                   (swap! (:positions env) update id
+                                     #(-> % (assoc :line line)
+                                          (assoc-in [:by-seq @(:seq-counter context)] line))))]
       (-> (prom/resolved (execution/execute-workflow-fn workflow (:args started)))
           (prom/then (fn [result]
                        (cond-> (assoc result :snapshot snapshot)
@@ -219,6 +238,7 @@
                            (update :trace conj (trace-entry (get-in active [:command :op])
                                                            machine (:machine response) input)))))
                   (when-let [claim (:claim input)]
+                    (swap! (:positions env) dissoc (:workflow-id claim))
                     (let [response (fsm/step (fsm/start (assoc claim :owner-id owner-id)) {:type :begin})]
                       (swap! session
                         #(-> % (assoc :active response :last response)
@@ -239,8 +259,9 @@
   "Drop the drive, not the store. Uncommitted side effects may run again."
   [session]
   (when-not (or (:disposed? @session) (:busy? @session))
-    (let [{:keys [store registry calls executor]} @session]
+    (let [{:keys [store registry calls executor positions]} @session]
       (p/shutdown-executor executor 0)
+      (reset! positions {})
       (p/recover-running! store owner-id)
       (swap! session #(-> % (update :generation inc) (update :restarts inc)
                           (assoc :active nil :last nil :fault nil

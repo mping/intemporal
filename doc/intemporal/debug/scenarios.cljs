@@ -1,6 +1,8 @@
 (ns intemporal.debug.scenarios
-  (:require [intemporal.core :as wf])
-  (:require-macros [intemporal.core :refer [defn-workflow stub-protocol]]))
+  (:require [intemporal.core :as wf]
+            [intemporal.debug.location])
+  (:require-macros [intemporal.core :refer [stub-protocol]]
+                   [intemporal.debug.source :refer [defn-workflow]]))
 
 (def ^:private wait-ms 600)
 (def ^:private retry-policy
@@ -25,7 +27,8 @@
         reserved ((wf/stub #'reserve) item)
         retried ((wf/stub #'unstable :retry-policy retry-policy) item)
         check (wf/stub #'inspect)
-        handles [(wf/async #(check "stock")) (wf/async #(check "shipping"))]
+        handles [(wf/async #(check "stock"))
+                 (wf/async #(check "shipping"))]
         first-result (wf/join-any handles)
         checks (wf/join-all handles)
         sync-child (wf/run-child-workflow #'child ["receipt"])

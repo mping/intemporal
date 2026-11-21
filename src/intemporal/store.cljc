@@ -247,9 +247,11 @@
         workflows (if-let [{parent-id :workflow-id parent-events :events}
                            parent-notification]
                     (if-let [parent (normalize-workflow (get workflows parent-id))]
-                      (assoc workflows parent-id
-                             (wake-workflow-state
-                               (append-workflow-events parent parent-events)))
+                      (if (domain/terminal-status? (:status parent))
+                        workflows
+                        (assoc workflows parent-id
+                               (wake-workflow-state
+                                 (append-workflow-events parent parent-events))))
                       workflows)
                     workflows)
         workflows (reduce apply-close-action workflows close-actions)]
@@ -309,23 +311,22 @@
             (claimable-ids (:workflows old) owner-id limit now-ms))))
 
   (requeue-running! [_ workflow-id owner-id]
-    (let [path    [:workflows workflow-id]
-          [old _] (swap-vals! state update-in path
-                              (fn [raw-wf]
-                                (let [wf (normalize-workflow raw-wf)]
-                                  (if (and wf
-                                           (= owner-id (:owner wf))
-                                           (not (domain/terminal-status? (:status wf)))
-                                           (= :running (:run-state wf)))
-                                    (-> wf
-                                        (assoc :run-state :runnable :next-run-at nil)
-                                        (update :revision inc))
-                                    wf))))
-          wf      (normalize-workflow (get-in old path))]
-      (boolean (and wf
-                    (= owner-id (:owner wf))
-                    (not (domain/terminal-status? (:status wf)))
-                    (= :running (:run-state wf))))))
+    (let [path [:workflows workflow-id]
+          eligible? (fn [wf]
+                      (and wf (= owner-id (:owner wf))
+                           (not (domain/terminal-status? (:status wf)))
+                           (= :running (:run-state wf))))
+          [old _] (swap-vals! state
+                    (fn [s]
+                      (let [wf (normalize-workflow (get-in s path))]
+                        ;; Missing IDs must not become reserved nil entries.
+                        (if (eligible? wf)
+                          (assoc-in s path
+                            (-> wf
+                                (assoc :run-state :runnable :next-run-at nil)
+                                (update :revision inc)))
+                          s))))]
+      (boolean (eligible? (normalize-workflow (get-in old path))))))
 
   (recover-running! [_ owner-id]
     (let [recover? (fn [raw-wf]
@@ -433,7 +434,7 @@
                       state
                       (fn [s]
                         (if-let [wf (normalize-workflow (get-in s [:workflows workflow-id]))]
-                          (if (domain/terminal-status? (:status wf))
+                          (if (or (domain/terminal-status? (:status wf)) (:cancelled wf))
                             s
                             (assoc-in s [:workflows workflow-id]
                                       (-> wf (assoc :cancelled true)
@@ -508,7 +509,7 @@
                  over the same backing). Defaults to a fresh (atom {}).
    - :checked? - :auto (default), true, or false. :auto installs CheckedStore
                  only when clojure.spec assertions are enabled.
-   - :cache - nil (default) or {:max-workflows n}; caches immutable histories
+   - :cache - nil (default) or {:max-workflows n :max-events n}; caches immutable histories
               by :history-revision while state, signals, and cancellation stay
               live. CheckedStore remains the outer decorator."
   [& {:keys [state checked? cache] :or {checked? :auto}}]

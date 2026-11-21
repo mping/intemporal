@@ -7,7 +7,14 @@
             [intemporal.debug.scenarios :as scenarios]
             [intemporal.internal.activity :as activity]
             [intemporal.protocol :as p]
-            [promesa.core :as prom]))
+            [promesa.core :as prom])
+  (:require-macros [intemporal.debug.source :refer [scenario-sources]]))
+
+(def ^:private source-code (scenario-sources))
+
+(defn- highlighted-code [model]
+  (let [lines (str/split-lines (get-in source-code [:all :text]))]
+    (mapv #(nth lines (dec %)) (get-in model [:location :lines]))))
 
 (def ^:private max-steps 800)
 
@@ -81,6 +88,48 @@
                 (is (= :completed (get-in result [:workflows 0 :status])))
                 (is (= 2 (count (:calls result))))
                 (is (= 1 (count (events-of s :signal-received))))))))))))
+
+(deftest source-follows-workflow
+  (async done
+    (run-test! done :recovery
+      (fn [s]
+        (is (empty? (get-in (debug/snapshot s) [:location :lines])))
+        (prom/let [effect (drive-until s #(= :execute-activity (:next-op %)))
+                   _ (debug/step! s)]
+          (is (str/includes? (first (highlighted-code effect)) "durable-booking"))
+          (is (= (:location effect) (:location (debug/snapshot s))) "Outcome commit keeps the call site")
+          (prom/let [waiting (drive-until s parked?)]
+            (is (str/includes? (first (highlighted-code waiting)) "wait-for-signal"))
+            (debug/restart! s)
+            (is (empty? (get-in (debug/snapshot s) [:location :lines])))
+            (debug/signal! s "root")
+            (prom/let [resumed (drive-until s #(= :execute-activity (:next-op %)))]
+              (is (str/includes? (first (highlighted-code resumed)) "after-restart")))))))))
+
+(deftest source-follows-async-child
+  (async done
+    (run-test! done :showcase
+      (fn [s]
+        (prom/let [batch (drive-until s #(= :execute-async (:next-op %)))]
+          (is (= 2 (count (highlighted-code batch))))
+          (is (some #(str/includes? % "stock") (highlighted-code batch)))
+          (is (some #(str/includes? % "shipping") (highlighted-code batch)))
+          (prom/let [child (drive-until s #(and (not= "root" (get-in % [:location :workflow-id]))
+                                              (= :execute-activity (:next-op %))))]
+            (is (= "root/child-8" (get-in child [:location :workflow-id])))
+            (is (str/includes? (first (highlighted-code child)) "(wf/stub #'inspect) item"))))))))
+
+(deftest source-follows-compensation
+  (async done
+    (run-test! done :failure
+      (fn [s]
+        (let [undo? #(and (= :execute-activity (:next-op %))
+                          (str/ends-with? (get-in % [:active :command :effect :suspension :activity-name]) "/release"))]
+          (prom/let [flight (drive-until s undo?)
+                     _ (debug/step! s)
+                     hotel (drive-until s undo?)]
+            (is (str/includes? (first (highlighted-code flight)) "#(undo flight)"))
+            (is (str/includes? (first (highlighted-code hotel)) "#(undo hotel)"))))))))
 
 (deftest timers-need-another-step
   (async done

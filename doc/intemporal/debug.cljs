@@ -15,6 +15,27 @@
 (defn- set-text! [id value] (set! (.-textContent (element id)) value))
 (defn- short-name [s] (last (str/split (str s) #"/")))
 
+(defn- render-code! [id source]
+  (set-html! id
+    (html (map (fn [line text]
+                 [:span {:class "source-line" :data-line line}
+                  [:span {:class "line-number" :aria-hidden "true"} (or line "")]
+                  text])
+               (:lines source) (str/split-lines (:text source))))))
+
+(defn- highlight-code! [{:keys [workflow-id lines]}]
+  (let [selected (set lines)]
+    (doseq [node (array-seq (.querySelectorAll js/document ".source-line"))]
+      (let [current? (boolean (selected (js/Number (.getAttribute node "data-line"))))]
+        (.toggle (.-classList node) "current" current?)
+        (if current?
+          (.setAttribute node "aria-current" "step")
+          (.removeAttribute node "aria-current"))))
+    (set-text! "code-location"
+               (if (seq lines)
+                 (str workflow-id " · " (if (= 1 (count lines)) "line " "lines ") (str/join ", " lines))
+                 "Step to replay a workflow call."))))
+
 (def ^:private nodes
   [[:load-snapshot 130 80] [:replay 430 80] [:load-close-tree 780 80]
    [:effect 130 290] [:commit 430 290] [:done 780 290]])
@@ -135,6 +156,7 @@
         (swap! app assoc :rendered stable)
         (set-text! "message" (:message model))
         (set-text! "hint" (get-in model [:scenario :hint]))
+        (highlight-code! (:location model))
         (let [response (or (:active model) (:last model))]
           (set-text! "active-id" (get-in response [:machine :workflow-id] "— unclaimed"))
           (set-html! "diagram" (diagram (get-in response [:machine :phase]) (last (:trace model)))))
@@ -149,7 +171,7 @@
         scenario (scenarios/create id)]
     (swap! app assoc :session (runtime/create scenario) :rendered nil :target-ids nil)
     (set-text! "code-label" (str "· " (:label scenario)))
-    (set-text! "scenario-code" (get source-code id)))
+    (render-code! "scenario-code" (get source-code id)))
   (refresh!))
 
 (defn- action! [f]
@@ -175,6 +197,6 @@
         (fn [_]
           (js/clearInterval (:timer @app))
           (runtime/dispose! (:session @app))))
-  (set-text! "scenario-source" (:all source-code))
+  (render-code! "scenario-source" (:all source-code))
   (reset-run!)
   (swap! app assoc :timer (js/setInterval refresh! refresh-ms)))

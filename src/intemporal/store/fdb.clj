@@ -74,7 +74,7 @@
   (fsub/get root (fsm-key "history" workflow-id)))
 
 (defn- fsm-history-identity-key [workflow-id event]
-  (fsm-key "history-id" workflow-id (pr-str (domain/event-identity event))))
+  (fsm-key "history-id" workflow-id (codec/encode (domain/event-identity event))))
 
 (defn- fsm-history-next-key [workflow-id]
   (fsm-key "history-next" workflow-id))
@@ -176,33 +176,34 @@
                                     started-event)
        (= (:parent workflow) parent)))
 
+(defn- fsm-max-seq
+  [tx root workflow-id workflow]
+  ;; Older workflows acquire the metadata on their next history write.
+  (or (:max-seq workflow)
+      (reduce max -1 (map :seq (fsm-workflow-history tx root workflow-id)))))
+
 (defn- fsm-append-events!
-  "Append first-write-wins event identities in one FDB transaction and update
-   the two history counters once when at least one identity was new."
+  "Append first-write-wins identities and advance history counters once."
   [tx root workflow-id workflow events]
   (let [history-sub (fsm-history-sub root workflow-id)
         start-next (long (or (<-bytes (fdb-core/get tx root
-                                                    (fsm-history-next-key workflow-id)))
-                             0))
-        [next-ordinal appended?]
-        (reduce (fn [[ordinal appended?] event]
+                                      (fsm-history-next-key workflow-id))) 0))
+        [next-ordinal max-seq]
+        (reduce (fn [[ordinal max-seq] event]
                   (let [identity-key (fsm-history-identity-key workflow-id event)]
                     (if (some? (fdb-core/get tx root identity-key))
-                      [ordinal appended?]
+                      [ordinal max-seq]
                       (do
                         (fdb-core/set tx history-sub (->tuple [ordinal]) (->bytes event))
                         (fdb-core/set tx root identity-key (->bytes ordinal))
-                        [(inc ordinal) true]))))
-                [start-next false]
+                        [(inc ordinal) (max max-seq (:seq event))]))))
+                [start-next (fsm-max-seq tx root workflow-id workflow)]
                 events)
-        workflow (if appended?
-                   (-> workflow
-                       (update :revision inc)
-                       (update :history-revision inc))
-                   workflow)]
+        appended? (> next-ordinal start-next)]
     (when appended?
       (fdb-core/set tx root (fsm-history-next-key workflow-id) (->bytes next-ordinal)))
-    workflow))
+    (cond-> (assoc workflow :max-seq max-seq)
+      appended? (-> (update :revision inc) (update :history-revision inc)))))
 
 (defn- fsm-wake-workflow
   [workflow]
@@ -218,7 +219,7 @@
   [tx root workflow-id]
   (when-let [workflow (fsm-read-workflow tx root workflow-id)]
     (let [subspace (fsm-child-sub root workflow-id)
-          next-terminal-seq (inc (reduce max -1 (map :seq (fsm-workflow-history tx root workflow-id))))]
+          next-terminal-seq (inc (fsm-max-seq tx root workflow-id workflow))]
       {:workflow-id workflow-id
        :revision (:revision workflow)
        :status (:status workflow)
@@ -243,6 +244,7 @@
                     :wake-version 0
                     :revision 0
                     :history-revision 0
+                    :max-seq -1
                     :next-signal-id 0
                     :cancel-requested? false
                     :parent parent}
@@ -265,9 +267,9 @@
         signal-consumable?
         (fn [{:keys [signal-name queue-id signal-id]}]
           (let [subspace (fsm-signal-sub root workflow-id)
-                ;; FIFO is per signal name, not lexicographic globally.
-                first-entry (first (filter #(= signal-name (ffirst %))
-                                           (ordered-range tx subspace (fsub/range subspace))))]
+                ;; Restrict the read and conflict range to this signal's head.
+                key-range (fsub/range subspace (->tuple [signal-name]))
+                first-entry (first (ordered-range tx subspace key-range 1))]
             (and first-entry
                  (= (long queue-id) (long (second (first first-entry))))
                  (= signal-id (:signal-id (second first-entry))))))]
@@ -345,8 +347,14 @@
 
   (get-workflow-status [_ workflow-id]
     (let [root (fsm-root root-subspace)]
-      (or (ftr/run db #(some-> (fsm-read-workflow % root workflow-id) :status))
-          :not-found)))
+      (ftr/run db
+        (fn [tx]
+          (let [workflow (fsm-read-workflow tx root workflow-id)]
+            (cond
+              (nil? workflow) :not-found
+              (fsm-terminal? workflow) (:status workflow)
+              (:cancel-requested? workflow) :cancelled
+              :else :running))))))
 
   ;; --- Durable scheduling + ownership-based recovery ---
   (claim-runnable! [_ owner-id limit now-ms]

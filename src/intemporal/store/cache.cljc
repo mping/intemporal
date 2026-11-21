@@ -13,28 +13,53 @@
   [cache workflow-id]
   (get-in @cache [:entries workflow-id]))
 
-(defn- trim-order
-  [order max-workflows]
-  (vec (take-last max-workflows order)))
+(def ^:private default-max-workflows 1024)
+(def ^:private default-max-events 100000)
+
+(defn- forget-entry
+  [{:keys [entries] :as state} workflow-id]
+  (if-let [{:keys [tick history]} (get entries workflow-id)]
+    (-> state
+        (update :entries dissoc workflow-id)
+        (update :order dissoc tick)
+        (update :event-count - (count history)))
+    state))
+
+(defn- trim-cache
+  [state max-workflows]
+  (loop [state state]
+    (if (or (> (count (:entries state)) max-workflows)
+            (> (:event-count state) (:max-events state)))
+      (recur (forget-entry state (val (first (:order state)))))
+      state)))
 
 (defn- remember!
   [cache max-workflows workflow-id history-revision history]
   (swap! cache
-         (fn [{:keys [entries order]}]
-           (let [order   (->> order (remove #(= workflow-id %)) vec)
-                 order   (trim-order (conj order workflow-id) max-workflows)
-                 entries (assoc entries workflow-id
-                                {:history-revision history-revision
-                                 :history (vec history)})
-                 entries (select-keys entries order)]
-             {:entries entries :order order}))))
+    (fn [state]
+      (let [state (forget-entry state workflow-id)
+            size (count history)
+            tick (inc (:tick state))]
+        ;; An oversized history must not evict every smaller workflow.
+        (if (> size (:max-events state))
+          state
+          (-> state
+              (assoc :tick tick)
+              (assoc-in [:entries workflow-id]
+                        {:history-revision history-revision :history (vec history) :tick tick})
+              (assoc-in [:order tick] workflow-id)
+              (update :event-count + size)
+              (trim-cache max-workflows)))))))
 
 (defn- invalidate!
   [cache workflow-id]
-  (swap! cache
-         (fn [{:keys [entries order]}]
-           {:entries (dissoc entries workflow-id)
-            :order (vec (remove #(= workflow-id %) order))})))
+  (swap! cache forget-entry workflow-id))
+
+(defn- remember-snapshot!
+  [cache max-workflows workflow-id snapshot]
+  (if (and snapshot (not (domain/terminal-status? (:status snapshot))))
+    (remember! cache max-workflows workflow-id (:history-revision snapshot) (:history snapshot))
+    (invalidate! cache workflow-id)))
 
 (defn- merge-first-wins
   [history events]
@@ -101,22 +126,25 @@
   (load-workflow-state [_ workflow-id]
     (p/load-workflow-state inner workflow-id))
   (load-snapshot [_ workflow-id]
-    (when-let [state (p/load-workflow-state inner workflow-id)]
-      (if-let [{:keys [history-revision history] :as entry} (cache-entry cache workflow-id)]
-        (if (= history-revision (:history-revision state))
-          ;; Touch after validation so an out-of-process history write can never
-          ;; promote stale data merely because it was read.
-          (do (remember! cache max-workflows workflow-id history-revision history)
-              (assoc state :history history))
-          (let [snapshot (p/load-snapshot inner workflow-id)]
-            (when snapshot
-              (remember! cache max-workflows workflow-id (:history-revision snapshot)
-                         (:history snapshot)))
-            snapshot))
+    (let [state (p/load-workflow-state inner workflow-id)
+          entry (cache-entry cache workflow-id)]
+      (cond
+        (nil? state)
+        (do (invalidate! cache workflow-id) nil)
+
+        (domain/terminal-status? (:status state))
+        (do (invalidate! cache workflow-id)
+            (p/load-snapshot inner workflow-id))
+
+        (and entry (= (:history-revision entry) (:history-revision state)))
+        ;; Validate against live metadata before promoting a cached history.
+        (do (remember! cache max-workflows workflow-id
+                       (:history-revision entry) (:history entry))
+            (assoc state :history (:history entry)))
+
+        :else
         (let [snapshot (p/load-snapshot inner workflow-id)]
-          (when snapshot
-            (remember! cache max-workflows workflow-id (:history-revision snapshot)
-                       (:history snapshot)))
+          (remember-snapshot! cache max-workflows workflow-id snapshot)
           snapshot))))
   (load-close-tree [_ workflow-id]
     (p/load-close-tree inner workflow-id))
@@ -147,16 +175,21 @@
 (defn wrap
   "Wrap an IFsmStore with a bounded history cache.
 
-  `config` is `{:max-workflows n}`. A nil config means no cache and returns the
-  original store, which keeps caching opt-in at every factory boundary."
+  Limits default to 1024 workflows and 100000 events across all histories.
+  Set :max-workflows and :max-events to positive integers to override them.
+  A nil config returns the original store."
   [store config]
   (if (nil? config)
     store
-    (let [max-workflows (or (:max-workflows config) 1024)]
+    (let [max-workflows (get config :max-workflows default-max-workflows)
+          max-events (get config :max-events default-max-events)]
       (when-not (pos-int? max-workflows)
         (throw (ex-info "Cache :max-workflows must be a positive integer"
                         {:cache config})))
-      (->CachedStore store (atom {:entries {} :order []}) max-workflows))))
+      (when-not (pos-int? max-events)
+        (throw (ex-info "Cache :max-events must be a positive integer" {:cache config})))
+      (->CachedStore store (atom {:entries {} :order (sorted-map) :tick 0
+                                 :event-count 0 :max-events max-events}) max-workflows))))
 
 (defn cached-store?
   [store]

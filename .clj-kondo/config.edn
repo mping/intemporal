@@ -13,6 +13,7 @@
 
            intemporal.core/with-workflow-engine clojure.core/let
            intemporal.core/defn-workflow clojure.core/defn
+           intemporal.debug.source/defn-workflow clojure.core/defn
 
            promesa.core/let clojure.core/let
            promesa.core/loop clojure.core/loop

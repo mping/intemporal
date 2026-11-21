@@ -3,6 +3,7 @@
    [intemporal.protocol :as p]
    [intemporal.store :as store]
    [intemporal.store.cache :as cache]
+   [intemporal.tests.store.regression-test :as regression]
    #?(:clj [clojure.test :refer [deftest is testing]]
       :cljs [cljs.test :refer-macros [deftest is testing]])))
 
@@ -81,6 +82,8 @@
 (defn run-store-tests
   "Run durability regressions against any backend with isolated workflow IDs."
   [st]
+  (regression/run-store-tests st)
+  (regression/printer-store-test st)
   (testing "consumed signals stay deduplicated" (signal-dedup st))
   (testing "creation identity survives progress" (creation-identity st))
   (testing "cached history keeps other writes" (cache-concurrency st))
